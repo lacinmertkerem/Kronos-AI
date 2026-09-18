@@ -145,7 +145,7 @@ def chat():
     
     try:
         response = client.models.generate_content(
-            model="gemini-3.6-flash",
+            model="gemini-2.0-flash",
             contents=f"{system_prompt}\nKullanıcı: {user_message}"
         )
         return jsonify({"response": response.text})
