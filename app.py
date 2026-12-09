@@ -1,13 +1,19 @@
 import os
+import time
 from flask import Flask, request, jsonify, render_template_string
 from google import genai
+from google.genai import types
+from google.genai.errors import APIError
 
 app = Flask(__name__)
 
-# API anahtarını güvenli bir şekilde sistemden (Environment Variables) alıyoruz
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
-# Telefonundan gireceğin havalı web arayüzü (HTML + CSS + JS)
+SYSTEM_PROMPT = (
+    "Sen Kronos adında gelişmiş bir yapay zekâ asistanısın. "
+    "Kullanıcıya bir Stark yapay zekası gibi havalı, net ve yardımcı cevaplar ver."
+)
+
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="tr">
@@ -25,6 +31,7 @@ HTML_TEMPLATE = """
             display: flex;
             flex-direction: column;
             height: 90vh;
+            box-sizing: border-box;
         }
         h2 {
             text-align: center;
@@ -48,6 +55,7 @@ HTML_TEMPLATE = """
             border-radius: 5px;
             max-width: 80%;
             word-wrap: break-word;
+            white-space: pre-wrap;
         }
         .user {
             background: #00f0ff22;
@@ -94,19 +102,23 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
         async function sendMsg() {
             const input = document.getElementById('user-input');
             const chatBox = document.getElementById('chat-box');
             const text = input.value.trim();
-            
+
             if (!text) return;
 
-            // Kullanıcı mesajını ekle
-            chatBox.innerHTML += `<div class="msg user"><b>Sen:</b> ${text}</div>`;
+            chatBox.innerHTML += `<div class="msg user"><b>Sen:</b> ${escapeHtml(text)}</div>`;
             input.value = '';
             chatBox.scrollTop = chatBox.scrollHeight;
 
-            // Kronos yanıtı bekliyor göstergesi
             const loadingId = 'loading-' + Date.now();
             chatBox.innerHTML += `<div class="msg kronos" id="${loadingId}"><i>Kronos yanıtlıyor...</i></div>`;
             chatBox.scrollTop = chatBox.scrollHeight;
@@ -118,9 +130,15 @@ HTML_TEMPLATE = """
                     body: JSON.stringify({ message: text })
                 });
                 const data = await response.json();
-                document.getElementById(loadingId).outerHTML = `<div class="msg kronos"><b>Kronos:</b> ${data.response}</div>`;
+                const target = document.getElementById(loadingId);
+                if (target) {
+                    target.outerHTML = `<div class="msg kronos"><b>Kronos:</b> ${escapeHtml(data.response)}</div>`;
+                }
             } catch (err) {
-                document.getElementById(loadingId).outerHTML = `<div class="msg kronos" style="color:red;">Hata oluştu!</div>`;
+                const target = document.getElementById(loadingId);
+                if (target) {
+                    target.outerHTML = `<div class="msg kronos" style="color:#ff5555;">Bağlantı hatası oluştu!</div>`;
+                }
             }
             chatBox.scrollTop = chatBox.scrollHeight;
         }
@@ -129,28 +147,49 @@ HTML_TEMPLATE = """
 </html>
 """
 
+
+def generate_with_retry(user_message: str, max_retries: int = 3) -> str:
+    model_name = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    config = types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT)
+
+    for attempt in range(max_retries):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=user_message,
+                config=config,
+            )
+            return response.text or "Yanıt boş döndü."
+        except APIError as e:
+            status_code = getattr(e, "code", None)
+            if status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                wait_time = 2 ** (attempt + 1)
+                time.sleep(wait_time)
+                continue
+            return f"API hatası ({status_code}): {e.message}"
+        except Exception as e:
+            return f"Sistem hatası: {str(e)}"
+
+    return "Sunucu şu an yoğun, lütfen birazdan tekrar dene."
+
+
 @app.route('/')
 def home():
     return render_template_string(HTML_TEMPLATE)
 
+
 @app.route('/chat', methods=['POST'])
 def chat():
-    user_message = request.json.get('message', '')
-    
+    data = request.get_json(silent=True) or {}
+    user_message = (data.get('message') or '').strip()
+
     if not user_message:
         return jsonify({"response": "Sizi duyamadım."})
 
-    # Kronos'un kişiliği ve istemi
-    system_prompt = "Sen Kronos adında gelişmiş bir yapay zekâ asistanısın. Kullanıcıya bir Stark yapay zekası gibi havalı, net ve yardımcı cevaplar ver."
-    
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.6-flash",
-            contents=f"{system_prompt}\nKullanıcı: {user_message}"
-        )
-        return jsonify({"response": response.text})
-    except Exception as e:
-        return jsonify({"response": f"Sistem hatası: {str(e)}"})
+    reply = generate_with_retry(user_message)
+    return jsonify({"response": reply})
+
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host='0.0.0.0', port=port)
